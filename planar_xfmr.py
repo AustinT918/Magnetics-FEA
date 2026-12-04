@@ -33,6 +33,7 @@ class ELP32:
     window_h: float = 3.2e-3
     base: float = 3.15e-3        # E back thickness (6.35 total - 3.2 legs)
     plate: float = 3.2e-3        # I plate thickness
+    gap: float = 0.0             # air gap between the E legs and the I plate (all three legs)
     le: float = 41.4e-3          # datasheet effective path length (E + I)
 
     @property
@@ -83,7 +84,9 @@ def turns(layers, w):
 
 
 # --------------------------------------------------------------------- mesh
-def make_mesh(core, layers, h_cond=0.05e-3, h_far=0.5e-3, margin=15e-3):
+def make_mesh(core, layers, h_cond=0.05e-3, h_far=0.5e-3, margin=15e-3, traces=None):
+    """traces: optional list of right-window conductor rectangles (x0, x1, z0, z1); each is
+    mirrored into the left window. Default: one rectangle per layer."""
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
     gmsh.model.add("planar")
@@ -93,16 +96,18 @@ def make_mesh(core, layers, h_cond=0.05e-3, h_far=0.5e-3, margin=15e-3):
         return occ.addRectangle(x0, z0, 0, x1 - x0, z1 - z0)
 
     xe, wh = core.x_e, core.window_h
-    air = rect(-xe - margin, xe + margin, -core.base - margin, wh + core.plate + margin)
+    z_top = wh + core.gap + core.plate                 # top surface of the I plate
+    air = rect(-xe - margin, xe + margin, -core.base - margin, z_top + margin)
     E = rect(-xe, xe, -core.base, wh)
     WL = rect(-core.x_w, -core.x_c, 0, wh)
     WR = rect(core.x_c, core.x_w, 0, wh)
     E_cut, _ = occ.cut([(2, E)], [(2, WL), (2, WR)], removeTool=True)
-    plate = rect(-xe, xe, wh, wh + core.plate)
+    plate = rect(-xe, xe, wh + core.gap, z_top)        # lifted by the air gap
     cond = []
-    for L in layers:
-        cond.append(rect(L.x0, L.x1, L.z0, L.z1))
-        cond.append(rect(-L.x1, -L.x0, L.z0, L.z1))
+    rects_r = traces if traces is not None else [(L.x0, L.x1, L.z0, L.z1) for L in layers]
+    for (cx0, cx1, cz0, cz1) in rects_r:
+        cond.append(rect(cx0, cx1, cz0, cz1))
+        cond.append(rect(-cx1, -cx0, cz0, cz1))
     occ.fragment([(2, air)], [(2, t) for _, t in E_cut] + [(2, plate)] + [(2, c) for c in cond])
     occ.synchronize()
 
@@ -113,7 +118,19 @@ def make_mesh(core, layers, h_cond=0.05e-3, h_far=0.5e-3, margin=15e-3):
     for k, v in dict(VIn=h_cond, VOut=h_far, XMin=-core.x_w, XMax=core.x_w, YMin=z_lo, YMax=z_hi,
                      ZMin=-1, ZMax=1, Thickness=1.0e-3).items():
         f.setNumber(1, k, v)
-    f.setAsBackgroundMesh(1)
+    fields = [1]
+    if core.gap > 0:                                   # fine mesh across the gap above each leg
+        h_g = min(h_far, max(core.gap / 3, 3e-6))
+        for k, (gx0, gx1) in enumerate([(-core.x_c, core.x_c), (core.x_w, xe), (-xe, -core.x_w)]):
+            tag = 2 + k
+            f.add("Box", tag)
+            for key, v in dict(VIn=h_g, VOut=h_far, XMin=gx0, XMax=gx1, YMin=wh - 0.1e-3,
+                               YMax=wh + core.gap + 0.1e-3, ZMin=-1, ZMax=1, Thickness=0.5e-3).items():
+                f.setNumber(tag, key, v)
+            fields.append(tag)
+    f.add("Min", 9)
+    f.setNumbers(9, "FieldsList", fields)
+    f.setAsBackgroundMesh(9)
     for opt in ("Mesh.MeshSizeFromPoints", "Mesh.MeshSizeExtendFromBoundary", "Mesh.MeshSizeFromCurvature"):
         gmsh.option.setNumber(opt, 0)
     gmsh.model.mesh.generate(2)
@@ -132,7 +149,7 @@ def make_mesh(core, layers, h_cond=0.05e-3, h_far=0.5e-3, margin=15e-3):
                 tris.append(remap[np.asarray(n, dtype=np.int64).reshape(-1, 3)])
     tris = np.vstack(tris)
     gmsh.finalize()
-    return coords[:, :2], tris, (-xe - margin, xe + margin, -core.base - margin, wh + core.plate + margin)
+    return coords[:, :2], tris, (-xe - margin, xe + margin, -core.base - margin, z_top + margin)
 
 
 # ------------------------------------------------------------------- solver
@@ -146,7 +163,7 @@ def solve(core, layers, mu_core=1450.0, **mesh_kw):
     win_l = (-core.x_w, -core.x_c, 0, wh)
     win_r = (core.x_c, core.x_w, 0, wh)
     in_E = inside(cen, (-core.x_e, core.x_e, -core.base, wh)) & ~inside(cen, win_l) & ~inside(cen, win_r)
-    in_I = inside(cen, (-core.x_e, core.x_e, wh, wh + core.plate))
+    in_I = inside(cen, (-core.x_e, core.x_e, wh + core.gap, wh + core.gap + core.plate))
     in_core = in_E | in_I
 
     nu = np.full(len(tris), 1.0 / MU0)
@@ -254,7 +271,10 @@ def analytic_leakage_1d(core, layers, t_d_list, width=None):
 
 
 def analytic_magnetizing(core, mu_core, Np):
-    return MU0 * mu_core * core.Ae / core.le * Np**2
+    """Reluctance model: core path le plus the gap crossed twice (center leg, then outer legs),
+    no fringing. FEA includes fringing and gives a higher L for larger gaps."""
+    R = core.le / (MU0 * mu_core * core.Ae) + 2 * core.gap / (MU0 * core.Ae)
+    return Np**2 / R
 
 
 def calibrate_mu(core, layers, AL, mu_ref=1450.0, **mesh_kw):
@@ -283,7 +303,7 @@ def plot(res, path, currents, title=""):
     wh = core.window_h
     h0 = ax[0].tripcolor(tri, facecolors=B, cmap="viridis", vmin=0, vmax=np.percentile(B, 99.5))
     ax[0].set_xlim(-(core.x_e + 3e-3) * 1e3, (core.x_e + 3e-3) * 1e3)
-    ax[0].set_ylim(-(core.base + 2e-3) * 1e3, (wh + core.plate + 2e-3) * 1e3)
+    ax[0].set_ylim(-(core.base + 2e-3) * 1e3, (wh + core.gap + core.plate + 2e-3) * 1e3)
     ax[0].set_title(f"|B| (mT) {title}")
     fig.colorbar(h0, ax=ax[0], shrink=0.8)
 

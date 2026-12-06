@@ -176,6 +176,22 @@ def current_density(model, sol, currents):
     return J
 
 
+def nodal_current_density(model, sol, currents):
+    """Complex J (A/m^2) at the mesh nodes of every conductor element, NaN elsewhere, plus the
+    boolean mask of conductor elements. For plotting with smooth shading."""
+    m = model
+    w = 2 * np.pi * sol["f"]
+    A = sum(sol["A"][:, j] * currents.get(n, 0.0) for j, n in enumerate(m["names"]))
+    e = sum(sol["e"][:, j] * currents.get(n, 0.0) for j, n in enumerate(m["names"]))
+    J = np.full(m["n_nodes"], np.nan, dtype=complex)
+    in_cond = np.zeros(len(m["tris"]), dtype=bool)
+    for j, cd in enumerate(m["conds"]):
+        idx = np.unique(m["tris"][cd["mask"]])
+        J[idx] = m["sigma"] * (e[j] - 1j * w * A[idx])
+        in_cond |= cd["mask"]
+    return J, in_cond
+
+
 def summarize(model, sol):
     """Impedance-derived quantities at one frequency (primary = 'P', secondary = 'S')."""
     Z = sol["Z"]
